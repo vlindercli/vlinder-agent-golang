@@ -1,0 +1,11 @@
+name = "hello-agent"
+description = "A starter agent — greets users, remembers names, and fetches fun facts."
+runtime = "container"
+executable = "localhost/hello-agent:latest"
+object_storage = "sqlite://data/objects.db"
+
+[requirements]
+services = ["infer", "kv"]
+
+[requirements.models]
+phi3 = "ollama://localhost:11434/phi3:latest"
