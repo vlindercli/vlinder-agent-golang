@@ -5,5 +5,9 @@ RUN go build -o /agent .
 
 FROM alpine:3.20
 COPY --from=build /agent /agent
+
+# Bake /etc/hosts so DNS resolves on read-only filesystems (e.g. Lambda)
+COPY hosts /etc/hosts
+
 EXPOSE 8080
-CMD ["/agent"]
+ENTRYPOINT ["/agent"]

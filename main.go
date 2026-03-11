@@ -1,40 +1,32 @@
 // Hello Agent — a starter Vlinder agent in Go.
 //
-// Demonstrates all bridge helper functions. The main logic uses KV storage
-// (to remember the user's name) and inference (for fun facts). The remaining
-// helpers are defined so you can see how to call every service.
+// Greets users, remembers names across sessions via KV storage,
+// and fetches fun facts via LLM inference.
 package main
 
 import (
 	"bytes"
-	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
 )
 
-var bridgeURL = getenv("VLINDER_BRIDGE_URL", "http://host.containers.internal:9000")
-
-func getenv(key, fallback string) string {
-	if v := os.Getenv(key); v != "" {
-		return v
-	}
-	return fallback
-}
+const (
+	kvBaseURL    = "http://sqlite-kv.vlinder.local:3544"
+	inferBaseURL = "http://ollama.vlinder.local:3544"
+	inferModel   = "phi3"
+	namePath     = "/user/name"
+)
 
 // ---------------------------------------------------------------------------
-// Bridge helpers — one function per SDK operation
+// Platform service clients
 // ---------------------------------------------------------------------------
 
-func bridgeCall(path string, body any) (string, error) {
-	data, err := json.Marshal(body)
-	if err != nil {
-		return "", err
-	}
-	resp, err := http.Post(bridgeURL+path, "application/json", bytes.NewReader(data))
+func kvGet(path string) (string, error) {
+	body, _ := json.Marshal(map[string]string{"path": path})
+	resp, err := http.Post(kvBaseURL+"/get", "application/json", bytes.NewReader(body))
 	if err != nil {
 		return "", err
 	}
@@ -43,103 +35,110 @@ func bridgeCall(path string, body any) (string, error) {
 	return string(out), err
 }
 
+func kvPut(path, content string) error {
+	body, _ := json.Marshal(map[string]string{"path": path, "content": content})
+	resp, err := http.Post(kvBaseURL+"/put", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	resp.Body.Close()
+	return nil
+}
+
 func infer(prompt string, maxTokens int) (string, error) {
-	return bridgeCall("/infer", map[string]any{"model": "phi3", "prompt": prompt, "max_tokens": maxTokens})
-}
+	payload := map[string]any{
+		"model": inferModel,
+		"messages": []map[string]string{
+			{"role": "user", "content": prompt},
+		},
+		"max_tokens": maxTokens,
+	}
+	body, _ := json.Marshal(payload)
+	resp, err := http.Post(inferBaseURL+"/v1/chat/completions", "application/json", bytes.NewReader(body))
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	out, _ := io.ReadAll(resp.Body)
 
-func embed(text string) (string, error) {
-	return bridgeCall("/embed", map[string]any{"model": "phi3", "text": text})
-}
-
-func kvGet(path string) (string, error) {
-	return bridgeCall("/kv/get", map[string]any{"path": path})
-}
-
-func kvPut(path, content string) (string, error) {
-	encoded := base64.StdEncoding.EncodeToString([]byte(content))
-	return bridgeCall("/kv/put", map[string]any{"path": path, "content": encoded})
-}
-
-func kvList(prefix string) (string, error) {
-	return bridgeCall("/kv/list", map[string]any{"path": prefix})
-}
-
-func kvDelete(path string) (string, error) {
-	return bridgeCall("/kv/delete", map[string]any{"path": path})
-}
-
-func vectorStore(key string, vector []float64, metadata string) (string, error) {
-	return bridgeCall("/vector/store", map[string]any{"key": key, "vector": vector, "metadata": metadata})
-}
-
-func vectorSearch(vector []float64, limit int) (string, error) {
-	return bridgeCall("/vector/search", map[string]any{"vector": vector, "limit": limit})
-}
-
-func vectorDelete(key string) (string, error) {
-	return bridgeCall("/vector/delete", map[string]any{"key": key})
-}
-
-func delegate(agent, input string) (string, error) {
-	return bridgeCall("/delegate", map[string]any{"agent": agent, "input": input})
-}
-
-func wait(handle string) (string, error) {
-	return bridgeCall("/wait", map[string]any{"handle": handle})
+	var result struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(out, &result); err != nil {
+		return "", err
+	}
+	if len(result.Choices) == 0 {
+		return "", fmt.Errorf("no choices in response")
+	}
+	return result.Choices[0].Message.Content, nil
 }
 
 // ---------------------------------------------------------------------------
 // Agent logic
 // ---------------------------------------------------------------------------
 
-func handleMessage(userInput string) string {
-	text := strings.TrimSpace(strings.ToLower(userInput))
+func invoke(w http.ResponseWriter, r *http.Request) {
+	body, _ := io.ReadAll(r.Body)
+	text := strings.TrimSpace(string(body))
+	lower := strings.ToLower(text)
 
-	if strings.HasPrefix(text, "my name is ") {
-		name := strings.TrimSpace(userInput)[len("my name is "):]
-		if _, err := kvPut("/user/name", name); err != nil {
-			return fmt.Sprintf("Error saving name: %v", err)
+	var response string
+
+	switch {
+	case text == "":
+		response = "Hello! Tell me your name with: my name is <name>"
+
+	case strings.HasPrefix(lower, "my name is "):
+		name := strings.TrimSpace(text[len("my name is "):])
+		if err := kvPut(namePath, name); err != nil {
+			response = fmt.Sprintf("Error saving name: %v", err)
+		} else {
+			response = fmt.Sprintf("Nice to meet you, %s! I'll remember that.", name)
 		}
-		return fmt.Sprintf("Nice to meet you, %s! I'll remember that.", name)
-	}
 
-	if text == "who am i" || text == "who am i?" || text == "what is my name" || text == "what is my name?" {
-		name, err := kvGet("/user/name")
-		if err != nil {
-			return "I don't know your name yet. Tell me with: my name is <name>"
+	case lower == "who am i" || lower == "who am i?" || lower == "what is my name" || lower == "what is my name?":
+		name, err := kvGet(namePath)
+		if err != nil || strings.TrimSpace(name) == "" {
+			response = "I don't know your name yet. Tell me with: my name is <name>"
+		} else {
+			response = fmt.Sprintf("You're %s!", strings.Trim(name, "\""))
 		}
-		return fmt.Sprintf("You're %s!", name)
-	}
 
-	if text == "surprise me" || text == "surprise me!" {
+	case lower == "surprise me" || lower == "surprise me!" || lower == "fun fact":
 		fact, err := infer("Tell me a short, surprising fun fact in one sentence.", 256)
 		if err != nil {
-			return fmt.Sprintf("I tried to think of something fun but hit an error: %v", err)
+			response = fmt.Sprintf("I tried to think of something fun but hit an error: %v", err)
+		} else {
+			response = fact
 		}
-		return fact
+
+	default:
+		name, err := kvGet(namePath)
+		if err != nil || strings.TrimSpace(name) == "" {
+			response = "Hello! Tell me your name with: my name is <name>"
+		} else {
+			response = fmt.Sprintf("Hello, %s! Say 'surprise me' for a fun fact, or tell me something.", strings.Trim(name, "\""))
+		}
 	}
 
-	name, err := kvGet("/user/name")
-	if err != nil {
-		return "Hello! Tell me your name with: my name is <name>"
-	}
-	return fmt.Sprintf("Hello, %s! Say 'surprise me' for a fun fact, or tell me something.", name)
+	w.Header().Set("Content-Type", "text/plain")
+	w.Write([]byte(response))
 }
 
 func main() {
-	http.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodGet && r.URL.Path == "/health" {
-			w.Write([]byte("ok"))
-			return
-		}
+	http.HandleFunc("/invoke", func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodPost {
 			http.Error(w, "expected POST", http.StatusMethodNotAllowed)
 			return
 		}
-		body, _ := io.ReadAll(r.Body)
-		response := handleMessage(string(body))
-		w.Header().Set("Content-Type", "text/plain")
-		w.Write([]byte(response))
+		invoke(w, r)
+	})
+	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+		w.Write([]byte("ok"))
 	})
 
 	fmt.Println("Hello Agent listening on :8080")

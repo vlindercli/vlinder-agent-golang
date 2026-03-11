@@ -9,38 +9,43 @@ fetches fun facts from an LLM.
 # Build the container image
 ./build.sh
 
-# Run with vlinder
-vlinder agent run -p .
+# Deploy and run
+vlinder agent deploy -p .
+vlinder agent run hello-agent
 ```
 
 ## How it works
 
-The agent is an HTTP server on port 8080. Vlinder sends user messages as POST
-requests and reads the plain-text response.
+The agent is a Go HTTP server running on port 8080. Vlinder sends user
+messages as `POST /invoke` requests and reads the plain-text response.
 
-To call platform services (inference, storage, etc.) the agent makes HTTP calls
-to the **bridge** — a sidecar URL provided via `VLINDER_BRIDGE_URL`.
+Platform services (inference, KV storage) are accessed via sidecar DNS
+hostnames. The sidecar runs inside the container network and proxies requests
+to the appropriate platform workers.
 
-## Bridge helpers
+| Hostname | Service |
+|----------|---------|
+| `sqlite-kv.vlinder.local:3544` | KV object storage |
+| `ollama.vlinder.local:3544` | LLM inference (Ollama) |
 
-`main.go` defines helper functions for every bridge operation:
+A `hosts` file is baked into the container image so DNS resolves correctly on
+read-only filesystems (e.g. Lambda runtime).
 
-| Function | Endpoint | Description |
-|----------|----------|-------------|
-| `infer(prompt, maxTokens)` | `/infer` | LLM completion |
-| `embed(text)` | `/embed` | Text embedding |
-| `kvGet(path)` | `/kv/get` | Read KV value |
-| `kvPut(path, content)` | `/kv/put` | Write KV value (base64) |
-| `kvList(prefix)` | `/kv/list` | List KV keys |
-| `kvDelete(path)` | `/kv/delete` | Delete KV key |
-| `vectorStore(key, vector, metadata)` | `/vector/store` | Store vector |
-| `vectorSearch(vector, limit)` | `/vector/search` | Search vectors |
-| `vectorDelete(key)` | `/vector/delete` | Delete vector |
-| `delegate(agent, input)` | `/delegate` | Delegate to agent |
-| `wait(handle)` | `/wait` | Wait for result |
+## Project structure
+
+```
+agent.toml          # Agent manifest — name, services, storage
+main.go             # Agent logic (net/http)
+go.mod              # Go module
+Dockerfile          # Multi-stage container build
+hosts               # DNS entries for sidecar hostnames
+build.sh            # Build script (podman)
+models/phi3.toml    # Model manifest
+```
 
 ## Customising
 
-1. Edit `main.go` — change `handleMessage()` to implement your logic
+1. Edit `main.go` — change `invoke()` to implement your logic
 2. Update `agent.toml` — change the name, description, models, and services
-3. Rebuild with `./build.sh`
+3. Add or change models in `models/`
+4. Rebuild with `./build.sh`
